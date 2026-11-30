@@ -1,57 +1,72 @@
-// cbBTC minute-bar bot: buy oversold dips, hold a fixed number of bars, repeat.
+// cbBTC minute-bar bot: buy pullbacks, but only while the tape is broadly going up.
 //
-// The dev window mean-reverts at the 15-to-60 minute scale: a close that sits 50 bps or more under
-// its close 15 bars back is followed, on average, by a bounce bigger than the ~26 bps a full-size
-// round trip costs (4 bps fee twice, 2 bps slippage twice, plus the pool's constant-product impact
-// against a ~600k USDC vault side). A fixed 60-bar hold captures that bounce; a profit target sits
-// inside the bounce's own dispersion and cuts the winners off early.
+// Long only, one position, all cash per entry. Three rules:
 //
-// One position at a time (the market allows one), long only, and the entry spends all its cash, so
-// every trade is the same size. max_slippage_bps is 100 bps past the latest close: far above what
-// this bot pays (~13 bps a side) but enough to refuse a fill into a liquidity hole. A refused buy is
-// not retried; the dip has to still be there on a later bar for the bot to act again.
+//   Regime gate: at least 38% of the last 120 bars closed up. Below that the market is
+//   distributing and bought dips keep going; above it, dips get absorbed by bids.
+//   Entry: close at least 45 bps under the close 12 bars back (wider than one bar's ~7 bps
+//   noise, still inside the bounce zone that shows up at 15-to-60 minute scales).
+//   Exit: after 60 bars. A bps target cuts winners and a trailing stop gets shaken out by the
+//   same noise the dip is made of; a fixed time exit is the dull rule that keeps the bounce.
+//
+// Round trip costs ~26 bps (4 bps fee twice, 2 bps slippage twice, constant-product impact
+// against a ~600k USDC vault side), so a 45 bps pullback in an up tape has to clear that.
+// max_slippage_bps=100 is far above the ~13 bps a side paid here, but refuses a fill into a
+// liquidity hole; a refused order is not retried, the condition just has to hold later.
 
-import { BPS, runBars, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
+import { BPS, runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** Bars of history the entry compares against. */
-const LOOKBACK_BARS = 15;
-/** How far the close must sit under the close LOOKBACK_BARS back, in bps, to buy. */
-const DIP_BPS = 50;
-/** Bars held after a buy's decision before it is sold. */
+
+/** Bars of history behind the up-bar share that gates entries. */
+const REGIME_BARS = 120;
+/** Require the share of up bars to be at least this (3800 of 10000 = 38%). */
+const REGIME_MIN_UP_BPS = 3800n;
+/** Bars the pullback is measured over. */
+const LOOKBACK_BARS = 12;
+/** Minimum drop from that close, in bps, to buy. */
+const PULLBACK_BPS = 45n;
+/** Bars held after the buy decision before selling. */
 const HOLD_BARS = 60;
-/** Refuse any fill more than this past the latest close (the modelled cost is ~13 bps a side). */
+/** Refuse any fill more than this far past the latest close. */
 const MAX_SLIPPAGE_BPS = 100;
 
-/** Closes by batch seq, so the entry can look back LOOKBACK_BARS bars. */
+/** Close of every bar seen so far, by seq; and whether it closed up on the one before. */
 const closes: bigint[] = [];
-/** Seq the open position was decided on; -1 while flat. */
+const upBars: boolean[] = [];
+/** Seq the open position was bought on; -1 while flat. */
 let entrySeq = -1;
 
 await runBars({
   onBatch(state): OrderInput[] {
-    if (state.warmingUp) return [];
     const close = state.close(SYMBOL);
-    if (close !== null) closes[state.seq] = close;
+    if (close !== null) {
+      const previous = closes[state.seq - 1];
+      closes[state.seq] = close;
+      upBars[state.seq] = previous !== undefined && close > previous;
+    }
+    if (state.warmingUp) return [];
 
     const position = state.positions.get(SYMBOL);
-    const held = position === undefined ? 0n : position.qty;
-
-    if (held > 0n) {
-      const opened = entrySeq < 0 ? state.seq : entrySeq;
-      if (state.seq - opened < HOLD_BARS) return [];
+    if (position !== undefined && position.qty > 0n) {
+      if (state.seq - entrySeq < HOLD_BARS) return [];
       entrySeq = -1;
-      const sell: SellInput = { side: 'sell', symbol: SYMBOL, qty: held, max_slippage_bps: MAX_SLIPPAGE_BPS };
-      return [sell];
+      return [{ side: 'sell', symbol: SYMBOL, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
 
-    if (close === null || state.seq < LOOKBACK_BARS) return [];
+    if (close === null || state.seq < REGIME_BARS) return [];
     const past = closes[state.seq - LOOKBACK_BARS];
     if (past === undefined) return [];
+
+    let ups = 0;
+    for (let i = state.seq - REGIME_BARS + 1; i <= state.seq; i++) if (upBars[i] === true) ups++;
+    if (BigInt(ups) * BPS < REGIME_MIN_UP_BPS * BigInt(REGIME_BARS)) return [];
+
+    // close / past <= 1 - PULLBACK_BPS/10000, in integers.
+    if (close * BPS > past * (BPS - PULLBACK_BPS)) return [];
+
     const cash = state.cash;
     if (cash < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-    // close / past - 1 < -DIP_BPS / 10000, in integers.
-    if (close * BPS > past * (BPS - BigInt(DIP_BPS))) return [];
     entrySeq = state.seq;
     return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
   },
